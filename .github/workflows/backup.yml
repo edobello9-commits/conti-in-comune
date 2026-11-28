@@ -1,0 +1,63 @@
+# Backup settimanale di tutti i dati, cifrato con password.
+# Si attiva solo dopo aver aggiunto due segreti del repository (Settings > Secrets and variables > Actions):
+#   SUPABASE_SERVICE_ROLE_KEY  la chiave segreta di Supabase: "secret" (sb_secret_...) o la vecchia "service_role"
+#                              (Project Settings > API Keys)
+#   BACKUP_PASSWORD            una password a scelta, serve per aprire i backup
+# Il backup si scarica da Actions > Backup dati > l'ultima esecuzione > Artifacts.
+# Dentro c'è backup.zip: si apre con 7-Zip e la password, e il file .json si carica nell'app
+# con "Ripristina da backup".
+name: Backup dati
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    env:
+      SR: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      PW: ${{ secrets.BACKUP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Controllo segreti
+        id: chk
+        run: |
+          if [ -z "$SR" ] || [ -z "$PW" ]; then
+            echo "::warning::Backup non attivo: mancano i segreti SUPABASE_SERVICE_ROLE_KEY e BACKUP_PASSWORD."
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Scarica ed esporta i dati
+        if: steps.chk.outputs.skip != '1'
+        run: |
+          set -euo pipefail
+          URL=$(grep -o 'https://[a-z0-9]*\.supabase\.co' index.html | head -1)
+          H=(-H "apikey: $SR")
+          curl -sf "${H[@]}" "$URL/rest/v1/groups?select=id,name,categories,created_by,members(id,name,user_id,created_at)" > groups.json
+          echo '[]' > exp.json
+          off=0
+          while :; do
+            curl -sf "${H[@]}" "$URL/rest/v1/expenses?select=*&order=date,id&offset=$off&limit=1000" > page.json
+            n=$(jq length page.json)
+            jq -s '.[0] + .[1]' exp.json page.json > tmp.json && mv tmp.json exp.json
+            [ "$n" -lt 1000 ] && break
+            off=$((off + 1000))
+          done
+          jq -n --slurpfile g groups.json --slurpfile e exp.json '{
+            app: "conti-in-comune", version: 1, exported: (now | todate),
+            groups: [ $g[0][] as $gr | {
+              id: $gr.id, name: $gr.name, categories: $gr.categories,
+              members: [ $gr.members | sort_by(.created_at)[] | {id, name, me: (.user_id != null and .user_id == $gr.created_by)} ],
+              expenses: [ $e[0][] | select(.group_id == $gr.id) | {id, type, desc: .description, amount, date, paidBy: .paid_by, category, mode, raw, shares, created: .created_at, updated: .updated_at} ]
+            } ]
+          }' > "conti-backup-$(date -u +%Y-%m-%d).json"
+          echo "Gruppi: $(jq length groups.json), spese: $(jq length exp.json)"
+          7z a -tzip -mem=AES256 -p"$PW" backup.zip conti-backup-*.json > /dev/null
+          rm -f groups.json exp.json page.json conti-backup-*.json
+      - uses: actions/upload-artifact@v4
+        if: steps.chk.outputs.skip != '1'
+        with:
+          name: conti-backup
+          path: backup.zip
+          retention-days: 90
