@@ -1,0 +1,41 @@
+# Evita che il progetto Supabase (piano Free) vada in pausa dopo 7 giorni senza attività.
+# Ogni 3 giorni chiama una funzione del database che non restituisce dati.
+# Una volta al mese aggiorna anche keepalive.txt: GitHub disattiva le azioni programmate
+# nei repository senza commit da 60 giorni.
+name: Keepalive Supabase
+on:
+  schedule:
+    - cron: "17 6 */3 * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ping del database
+        run: |
+          URL=$(grep -o 'supabaseUrl: *"[^"]*"' index.html | head -1 | sed 's/.*"\(.*\)"/\1/')
+          KEY=$(grep -o 'supabaseAnonKey: *"[^"]*"' index.html | head -1 | sed 's/.*"\(.*\)"/\1/')
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then
+            URL=$(grep -o 'https://[a-z0-9]*\.supabase\.co' index.html | head -1)
+            KEY=$(grep -o 'eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*' index.html | head -1)
+          fi
+          for i in 1 2 3; do
+            code=$(curl -s -o /tmp/out -w '%{http_code}' -X POST "$URL/rest/v1/rpc/keepalive" -H "apikey: $KEY" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d '{}')
+            echo "Risposta: $code $(cat /tmp/out)"
+            [ "$code" = "200" ] && exit 0
+            sleep 20
+          done
+          echo "::error::Il database non risponde. Se il progetto è in pausa, riattivalo dalla dashboard di Supabase."
+          exit 1
+      - name: Tiene attive le azioni programmate
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 30 * 86400 )) ]; then
+            date -u +%Y-%m-%d > keepalive.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898333+github-actions[bot]@users.noreply.github.com"
+            git add keepalive.txt && git commit -m "keepalive" && git push
+          fi
